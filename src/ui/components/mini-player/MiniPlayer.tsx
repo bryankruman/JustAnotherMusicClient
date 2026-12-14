@@ -10,6 +10,7 @@ import {
   type PointerEvent,
   type WheelEvent,
 } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { cursorPosition, getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -54,7 +55,7 @@ const HOVER_MARGIN_X = 10;
 const HOVER_MARGIN_Y = 8;
 const COLLAPSE_GRACE_MS = 300;
 const WINDOWS_HOVER_ACTIVE_POLL_MS = 50;
-const WINDOWS_HOVER_IDLE_POLL_MS = 250;
+const WINDOWS_COLLAPSE_REGION_DELAY_MS = 220;
 const RIGHT_MOUSE_BUTTON = 2;
 const LEFT_MOUSE_BUTTON = 0;
 const INTERACTIVE_SELECTOR = "button, input, a, [role='button']";
@@ -75,7 +76,12 @@ export default function MiniPlayer() {
   const [cachedArtwork, setCachedArtwork] = useState<string | null>(null);
   const hoverAction = useMiniPlayerHoverAction();
   const expandedRef = useRef(false);
+  const isDraggingRef = useRef(false);
   const dragTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const windowsCollapseRegionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const windowsWindowPositionRef = useRef<PhysicalPosition | null>(null);
+  const windowsWindowSizeRef = useRef<Awaited<ReturnType<typeof win.outerSize>> | null>(null);
+  const windowsLastOverAtRef = useRef(0);
   const seekPreviewClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const volumePreviewClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const volumeEmitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -91,15 +97,55 @@ export default function MiniPlayer() {
 
   const isVolumeMode = hoverAction === "volume" || volumePreview !== null;
 
+  const setDraggingBoth = (value: boolean) => {
+    isDraggingRef.current = value;
+    setIsDragging(value);
+  };
+
   const setIgnoreCursorEventsWhenReady = async (ignore: boolean) => {
-    if (isLinux) return;
+    if (isLinux || isWindows) return;
 
     await win.setIgnoreCursorEvents(ignore);
   };
 
-  const setExpandedBoth = (value: boolean) => {
+  const clearWindowsCollapseRegionTimer = () => {
+    if (windowsCollapseRegionTimerRef.current) {
+      clearTimeout(windowsCollapseRegionTimerRef.current);
+      windowsCollapseRegionTimerRef.current = null;
+    }
+  };
+
+  const syncWindowsMiniPlayerRegion = (nextExpanded: boolean, immediate = false) => {
+    if (!isWindows) return;
+
+    clearWindowsCollapseRegionTimer();
+    if (nextExpanded || immediate) {
+      void invoke("set_mini_player_expanded", { expanded: nextExpanded }).catch(() => {});
+      return;
+    }
+
+    windowsCollapseRegionTimerRef.current = setTimeout(() => {
+      windowsCollapseRegionTimerRef.current = null;
+      void invoke("set_mini_player_expanded", { expanded: false }).catch(() => {});
+    }, WINDOWS_COLLAPSE_REGION_DELAY_MS);
+  };
+
+  const setExpandedBoth = (value: boolean, immediateRegion = false) => {
+    if (expandedRef.current !== value || immediateRegion) {
+      syncWindowsMiniPlayerRegion(value, immediateRegion);
+    }
     expandedRef.current = value;
     setExpanded(value);
+  };
+
+  const expandWindowsMiniPlayer = () => {
+    if (!isWindows) return;
+    windowsLastOverAtRef.current = Date.now();
+    if (!expandedRef.current) {
+      setExpandedBoth(true);
+    } else {
+      syncWindowsMiniPlayerRegion(true);
+    }
   };
 
   const saveCurrentPosition = async () => {
@@ -151,7 +197,8 @@ export default function MiniPlayer() {
       if (volumeEmitTimerRef.current) {
         clearTimeout(volumeEmitTimerRef.current);
       }
-      setIsDragging(false);
+      clearWindowsCollapseRegionTimer();
+      setDraggingBoth(false);
     };
   }, []);
 
@@ -226,91 +273,38 @@ export default function MiniPlayer() {
   }, []);
 
   useEffect(() => {
-    if (isMacOS || isLinux) return;
-
-    let windowPosition: PhysicalPosition | null = null;
-    let windowSize: Awaited<ReturnType<typeof win.outerSize>> | null = null;
-    let isOver = false;
-    let lastOverAt = 0;
-    let hasEnabledPassThrough = false;
-    let running = true;
-    let timer: ReturnType<typeof setTimeout>;
+    if (!isWindows) return;
 
     const refreshWindowBounds = async () => {
       const [position, size] = await Promise.all([
         win.outerPosition(),
         win.outerSize(),
       ]);
-      windowPosition = position;
-      windowSize = size;
+      windowsWindowPositionRef.current = position;
+      windowsWindowSizeRef.current = size;
     };
 
-    const poll = async () => {
-      if (!running) return;
-
-      try {
-        if (!windowPosition || !windowSize) {
-          await refreshWindowBounds();
-        }
-        if (!hasEnabledPassThrough) {
-          await setIgnoreCursorEventsWhenReady(true);
-          hasEnabledPassThrough = true;
-        }
-
-        const cursor = await cursorPosition();
-        const position = windowPosition;
-        const size = windowSize;
-        if (!position || !size) {
-          throw new Error("Mini-player bounds unavailable.");
-        }
-        const totalHeight = expandedRef.current
-          ? BOTTOM_PILL_HEIGHT + GAP + TOP_PILL_HEIGHT
-          : BOTTOM_PILL_HEIGHT;
-
-        const pillLeft = position.x + (size.width - PILL_WIDTH) / 2 - HOVER_MARGIN_X;
-        const pillBottom = position.y + size.height;
-        const pillTop = pillBottom - totalHeight - HOVER_MARGIN_Y;
-        const pillRight = pillLeft + PILL_WIDTH + (HOVER_MARGIN_X * 2);
-        const hoverBottom = pillBottom + HOVER_MARGIN_Y;
-        const over = cursor.x >= pillLeft
-          && cursor.x <= pillRight
-          && cursor.y >= pillTop
-          && cursor.y <= hoverBottom;
-
-        if (over) {
-          lastOverAt = Date.now();
-        }
-
-        const shouldStayOpen = isSliderActiveRef.current
-          || over
-          || (isOver && Date.now() - lastOverAt < COLLAPSE_GRACE_MS);
-
-        if (shouldStayOpen && !isOver) {
-          isOver = true;
-          await setIgnoreCursorEventsWhenReady(false);
-          setExpandedBoth(true);
-        } else if (!shouldStayOpen && isOver) {
-          isOver = false;
-          await setIgnoreCursorEventsWhenReady(true);
-          setExpandedBoth(false);
-        }
-      } catch (_) {}
-
-      timer = setTimeout(
-        poll,
-        isOver || isSliderActiveRef.current ? WINDOWS_HOVER_ACTIVE_POLL_MS : WINDOWS_HOVER_IDLE_POLL_MS,
-      );
+    const handleVisibilityChange = () => {
+      if (
+        document.visibilityState === "hidden"
+        && !isDraggingRef.current
+        && !isSliderActiveRef.current
+      ) {
+        setExpandedBoth(false, true);
+      }
     };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     const setup = async () => {
-      void refreshWindowBounds();
+      await refreshWindowBounds();
+      syncWindowsMiniPlayerRegion(expandedRef.current, true);
       const unlistenMoved = await win.onMoved(({ payload }) => {
-        windowPosition = new PhysicalPosition(payload.x, payload.y);
+        windowsWindowPositionRef.current = new PhysicalPosition(payload.x, payload.y);
       });
       const unlistenResized = await win.onResized(({ payload }) => {
-        windowSize = payload;
+        windowsWindowSizeRef.current = payload;
       });
-      poll();
 
       return () => {
         unlistenMoved();
@@ -320,11 +314,79 @@ export default function MiniPlayer() {
 
     const cleanup = setup();
     return () => {
-      running = false;
-      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       void cleanup.then((unlisten) => unlisten());
     };
   }, []);
+
+  useEffect(() => {
+    if (!isWindows || !expanded) return;
+
+    let running = true;
+    let timer: ReturnType<typeof setTimeout>;
+    windowsLastOverAtRef.current = Date.now();
+
+    const poll = async () => {
+      if (!running) return;
+
+      try {
+        if (!windowsWindowPositionRef.current || !windowsWindowSizeRef.current) {
+          const [position, size] = await Promise.all([
+            win.outerPosition(),
+            win.outerSize(),
+          ]);
+          windowsWindowPositionRef.current = position;
+          windowsWindowSizeRef.current = size;
+        }
+
+        const position = windowsWindowPositionRef.current;
+        const size = windowsWindowSizeRef.current;
+        if (!position || !size) {
+          throw new Error("Mini-player bounds unavailable.");
+        }
+
+        const cursor = await cursorPosition();
+        const scale = size.width > 0 ? size.width / PILL_WIDTH : 1;
+        const totalHeight = (BOTTOM_PILL_HEIGHT + GAP + TOP_PILL_HEIGHT) * scale;
+        const marginX = HOVER_MARGIN_X * scale;
+        const marginY = HOVER_MARGIN_Y * scale;
+
+        const pillLeft = position.x - marginX;
+        const pillRight = position.x + size.width + marginX;
+        const pillBottom = position.y + size.height;
+        const pillTop = pillBottom - totalHeight - marginY;
+        const hoverBottom = pillBottom + marginY;
+        const over = cursor.x >= pillLeft
+          && cursor.x <= pillRight
+          && cursor.y >= pillTop
+          && cursor.y <= hoverBottom;
+
+        if (over) {
+          windowsLastOverAtRef.current = Date.now();
+        }
+
+        const shouldStayOpen = isSliderActiveRef.current
+          || isDraggingRef.current
+          || over
+          || Date.now() - windowsLastOverAtRef.current < COLLAPSE_GRACE_MS;
+
+        if (!shouldStayOpen) {
+          setExpandedBoth(false);
+          return;
+        }
+      } catch (_) {}
+
+      if (running) {
+        timer = setTimeout(poll, WINDOWS_HOVER_ACTIVE_POLL_MS);
+      }
+    };
+
+    timer = setTimeout(poll, WINDOWS_HOVER_ACTIVE_POLL_MS);
+    return () => {
+      running = false;
+      clearTimeout(timer);
+    };
+  }, [expanded]);
 
   useEffect(() => {
     if (!isMacOS && !isLinux) return;
@@ -352,6 +414,9 @@ export default function MiniPlayer() {
   }, []);
 
   const handleRestore = async () => {
+    if (isWindows) {
+      setExpandedBoth(false, true);
+    }
     await emit("mini-player:restore-main");
     await win.hide();
     const mainWin = await WebviewWindow.getByLabel("main");
@@ -469,6 +534,9 @@ export default function MiniPlayer() {
   };
 
   const handleClose = async () => {
+    if (isWindows) {
+      setExpandedBoth(false, true);
+    }
     await win.hide();
     await emit("mini-player:hidden");
   };
@@ -479,7 +547,8 @@ export default function MiniPlayer() {
       dragTimerRef.current = null;
     }
 
-    setIsDragging(false);
+    setDraggingBoth(false);
+    windowsLastOverAtRef.current = Date.now();
     try {
       await saveCurrentPosition();
     } catch (_) {}
@@ -498,7 +567,7 @@ export default function MiniPlayer() {
     const startCursor = await cursorPosition();
     const startPosition = await win.outerPosition();
 
-    setIsDragging(true);
+    setDraggingBoth(true);
     try {
       await win.setCursorIcon("grabbing");
     } catch (_) {}
@@ -564,8 +633,18 @@ export default function MiniPlayer() {
     }
   };
 
-  const handleMacPointerEnter = () => {
+  const handlePillPointerEnter = () => {
+    if (isWindows) {
+      expandWindowsMiniPlayer();
+      return;
+    }
     if (isMacOS || isLinux) setExpandedBoth(true);
+  };
+
+  const handleWindowsPillMouseMove = () => {
+    if (isWindows && !expandedRef.current) {
+      expandWindowsMiniPlayer();
+    }
   };
 
   const handleMacPointerLeave = (event: MouseEvent<HTMLElement>) => {
@@ -734,7 +813,7 @@ export default function MiniPlayer() {
     >
       <div
         className={`${styles.expandedPill} ${expanded ? styles.expandedPillVisible : ""}`}
-        onMouseEnter={handleMacPointerEnter}
+        onMouseEnter={handlePillPointerEnter}
         onMouseLeave={handleMacPointerLeave}
       >
         <button 
@@ -771,7 +850,8 @@ export default function MiniPlayer() {
           expanded ? styles.miniContainerExpanded : "",
           isDragging ? styles.dragging : "",
         ].filter(Boolean).join(" ")}
-        onMouseEnter={handleMacPointerEnter}
+        onMouseEnter={handlePillPointerEnter}
+        onMouseMove={handleWindowsPillMouseMove}
         onMouseLeave={handleMacPointerLeave}
         onMouseDown={(event) => void handleContainerMouseDown(event)}
         onMouseUp={(event) => {

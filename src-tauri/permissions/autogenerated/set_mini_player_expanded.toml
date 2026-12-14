@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-mini-player-expanded"
+description = "Enables the set_mini_player_expanded command without any pre-configured scope."
+commands.allow = ["set_mini_player_expanded"]
+
+[[permission]]
+identifier = "deny-set-mini-player-expanded"
+description = "Denies the set_mini_player_expanded command without any pre-configured scope."
+commands.deny = ["set_mini_player_expanded"]

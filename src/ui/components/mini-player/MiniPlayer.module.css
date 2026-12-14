@@ -1,3 +1,10 @@
+:global(html[data-mini-player]),
+:global(html[data-mini-player] body),
+:global(html[data-mini-player] #root) {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 .wrapper {
   width: 160px;
   height: 100%;
@@ -26,8 +33,6 @@
   padding: 0 8px 0 6px;
   box-sizing: border-box;
   background: rgb(15, 15, 17);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border-radius: 50px;
   border: 0.5px solid rgba(255, 255, 255, 0.08);
   pointer-events: all;
@@ -47,11 +52,10 @@
 /* top pill */
 .expandedPill {
   width: 160px;
-  padding: 10px 14px;
+  height: 36px;
+  padding: 0 14px;
   box-sizing: border-box;
   background: rgb(15, 15, 17);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
   border-radius: 50px;
   border: 0.5px solid rgba(255, 255, 255, 0.08);
   pointer-events: none;
@@ -60,6 +64,7 @@
   transition: opacity 0.2s ease, transform 0.2s ease;
   flex-shrink: 0;
   display: flex;
+  align-items: center;
 }
 
 .expandedPillVisible {

@@ -51,6 +51,8 @@ use rand::{rngs::OsRng, RngCore};
 mod macos_media;
 #[cfg(target_os = "windows")]
 mod windows_media;
+#[cfg(target_os = "windows")]
+mod windows_mini_player;
 
 mod discord_rpc;
 mod lastfm;
@@ -3782,6 +3784,19 @@ fn position_isolated_player_window(app: &tauri::AppHandle) {
     )));
 }
 
+#[tauri::command]
+fn set_mini_player_expanded(app: tauri::AppHandle, expanded: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_mini_player::set_expanded(&app, expanded)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, expanded);
+        Ok(())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize Discord RPC manager
@@ -3795,6 +3810,17 @@ pub fn run() {
         for window in &mut context.config_mut().app.windows {
             if window.label == "main" {
                 window.decorations = true;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "mini-player" {
+                // On Windows, tao's WM_ERASEBKGND paints a solid GDI brush (ignoring alpha)
+                // whenever background_color is set, while wry already forces WebView2's
+                // DefaultBackgroundColor to transparent when transparent=true.
+                window.background_color = None;
             }
         }
     }
@@ -3864,8 +3890,15 @@ pub fn run() {
             player.set_ignore_cursor_events(true)?;
             position_isolated_player_window(app.handle());
             player.show()?;
+            #[cfg(target_os = "windows")]
+            windows_mini_player::configure_transparent_overlay_window(&player);
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.set_focus();
+            }
+
+            #[cfg(target_os = "windows")]
+            if let Some(mini) = app.get_webview_window("mini-player") {
+                windows_mini_player::configure_mini_player_window(&mini);
             }
 
             let tray_menu = MenuBuilder::new(app)
@@ -4012,7 +4045,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             macos_media::update_macos_media_session,
             #[cfg(target_os = "windows")]
-            windows_media::update_windows_media_session
+            windows_media::update_windows_media_session,
+            set_mini_player_expanded
         ])
         .run(context)
         .expect("error while running tauri application");

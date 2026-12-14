@@ -53,6 +53,7 @@ fn main() {
             "discord_rpc_clear",
             "update_macos_media_session",
             "update_windows_media_session",
+            "set_mini_player_expanded",
         ]),
     ))
     .expect("Tauri capability generation failed")
